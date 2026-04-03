@@ -9,13 +9,24 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException, Request
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
 import uvicorn
 import json
+
+# Structured logging (must be imported early)
+from core.logging_config import get_logger
+from core.redis_client import init_redis, close_redis
+from core.session_store import SessionStore
+from core.auth import get_current_user, AUTH_ENABLED
+from core.rate_limiter import chat_rate_limiter
+
+logger = get_logger(__name__)
 
 # Import custom modules
 from agent.scheduling_agent import SchedulingAgent
@@ -28,133 +39,144 @@ from models.schemas import (
     BookingRequest, BookingResponse, PatientInfo
 )
 
+# Session store (Redis-backed with in-memory fallback)
+session_store = SessionStore()
+
+# Global flag to track if database is available
+db_available = False
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application startup and shutdown lifecycle."""
+    global db_available
+
+    logger.info("Starting Medical Appointment Scheduling Agent")
+
+    # Initialize Redis
+    await init_redis()
+
+    # Initialize database
+    db_available = False
+    try:
+        try:
+            from database import init_db
+        except ImportError:
+            try:
+                from .database import init_db
+            except ImportError:
+                from backend.database import init_db
+
+        db_available = init_db()
+        if not db_available:
+            logger.warning("Database not available, continuing in demo mode")
+    except Exception as e:
+        logger.error("Database initialization error", extra={"error": str(e)})
+        db_available = False
+
+    # Initialize FAQ knowledge base
+    logger.info("Loading FAQ knowledge base")
+    await faq_retriever.initialize()
+
+    logger.info("System ready", extra={"db_available": db_available, "auth_enabled": AUTH_ENABLED})
+
+    yield
+
+    # Shutdown
+    await close_redis()
+    logger.info("Application shutdown complete")
+
+
 # Initialize FastAPI app
 app = FastAPI(
     title="Medical Appointment Scheduling Agent",
     description="AI-powered conversational agent for medical appointment scheduling",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
-# CORS middleware
+# CORS middleware - restrict origins from environment
+cors_origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:3000,http://localhost:5173"
+).split(",")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in cors_origins],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*", "ngrok-skip-browser-warning"],  # Allow ngrok bypass header
+    allow_headers=["*", "ngrok-skip-browser-warning"],
 )
 
 # Include booking routes
 try:
     from api.bookings import router as bookings_router
     app.include_router(bookings_router)
-    print("✅ Booking API routes included")
+    logger.info("Booking API routes included")
 except ImportError:
     try:
         from .api.bookings import router as bookings_router
         app.include_router(bookings_router)
-        print("✅ Booking API routes included")
+        logger.info("Booking API routes included")
     except ImportError:
-        print("⚠️  Booking API routes not available")
+        logger.warning("Booking API routes not available")
+
+# Include auth routes
+try:
+    from api.auth_routes import router as auth_router
+    app.include_router(auth_router)
+    logger.info("Auth API routes included")
+except ImportError:
+    logger.warning("Auth API routes not available")
 
 # Initialize components
-# Use LLM for natural conversational responses (set use_llm=False to disable)
 scheduling_agent = SchedulingAgent(use_llm=True)
 faq_retriever = FAQRetriever()
 calendly_client = CalendlyClient()
 availability_tool = AvailabilityTool(calendly_client)
 
-# Session storage (in production, use Redis or database)
-sessions: Dict[str, Dict[str, Any]] = {}
-
-# Global flag to track if database is available
-db_available = False
-
-
-@app.on_event("startup")
-async def startup_event():
-    """Initialize services on startup"""
-    print("🚀 Starting Medical Appointment Scheduling Agent...")
-    
-    # Initialize database and create tables
-    global db_available
-    db_available = False
-    try:
-        # Try direct import first (when running from backend/ directory)
-        try:
-            from database import init_db
-        except ImportError:
-            # Fallback to relative import
-            try:
-                from .database import init_db
-            except ImportError:
-                # Fallback to absolute import
-                from backend.database import init_db
-        
-        db_available = init_db()
-        if not db_available:
-            print("   Continuing in demo mode (database not available)")
-    except Exception as e:
-        print(f"⚠️  Database initialization error: {e}")
-        print("   Continuing in demo mode (using in-memory storage)")
-        db_available = False
-    
-    print("📚 Loading FAQ knowledge base...")
-    await faq_retriever.initialize()
-    print("✅ System ready!")
-
 
 @app.get("/")
 async def root():
-    """Health check endpoint"""
+    """Health check endpoint (no auth required)"""
     return {
         "status": "healthy",
         "service": "Medical Appointment Scheduling Agent",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "auth_enabled": AUTH_ENABLED,
     }
 
 
 @app.post("/api/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+async def chat(
+    request: ChatRequest,
+    _user: dict = Depends(get_current_user),
+    _rate: None = Depends(chat_rate_limiter),
+):
     """
-    Main chat endpoint for conversational interaction
-    
-    Args:
-        request: ChatRequest containing user message and session_id
-    
-    Returns:
-        ChatResponse with agent's reply and updated context
+    Main chat endpoint for conversational interaction.
+    Requires JWT authentication when AUTH_ENABLED=true.
+    Rate limited to prevent API abuse.
     """
     try:
         session_id = request.session_id
         user_message = request.message
-        
-        # Initialize or retrieve session
-        if session_id not in sessions:
-            sessions[session_id] = {
-                "context": "greeting",
-                "previous_context": None,
-                "appointment_type": None,
-                "patient_info": {},
-                "available_slots": [],
-                "selected_slot": None,
-                "conversation_history": [],
-                "timezone": None
-            }
-        
-        session = sessions[session_id]
-        
+
+        # Get or create session from Redis-backed store
+        session = await session_store.get(session_id)
+
         # Update timezone if provided
         if request.timezone:
             session["timezone"] = request.timezone
-        
+
         # Add user message to history
         session["conversation_history"].append({
             "role": "user",
             "content": user_message,
             "timestamp": datetime.now().isoformat()
         })
-        
+
         # Process message through agent
         response = await scheduling_agent.process_message(
             message=user_message,
@@ -162,24 +184,24 @@ async def chat(request: ChatRequest):
             faq_retriever=faq_retriever,
             calendly_client=calendly_client
         )
-        
+
         # Add agent response to history
         session["conversation_history"].append({
             "role": "assistant",
             "content": response["message"],
             "timestamp": datetime.now().isoformat()
         })
-        
+
         # Update session - preserve previous context if switching
         if "previous_context" in response:
             session["previous_context"] = response["previous_context"]
-        
+
         # Update context
         new_context = response.get("context", session["context"])
         if new_context != session["context"]:
             session["previous_context"] = session["context"]
         session["context"] = new_context
-        
+
         # Update other session fields
         if "appointment_type" in response:
             session["appointment_type"] = response["appointment_type"]
@@ -189,11 +211,13 @@ async def chat(request: ChatRequest):
             session["selected_slot"] = response["selected_slot"]
         if "patient_info" in response:
             session["patient_info"] = {**session.get("patient_info", {}), **response["patient_info"]}
-        
-        # Store system prompt info in session for reference
+
         if "current_system_prompt" in response:
             session["current_system_prompt"] = response.get("current_system_prompt")
-        
+
+        # Persist updated session
+        await session_store.set(session_id, session)
+
         # Convert available slots to user's timezone if needed
         available_slots = response.get("available_slots")
         if available_slots and session.get("timezone"):
@@ -202,59 +226,47 @@ async def chat(request: ChatRequest):
                     from utils.timezone_utils import convert_slot_to_timezone, DEFAULT_CLINIC_TIMEZONE
                 except ImportError:
                     from backend.utils.timezone_utils import convert_slot_to_timezone, DEFAULT_CLINIC_TIMEZONE
-                
-                # Convert each slot individually (each may have different date)
+
                 converted_slots = []
                 for slot in available_slots:
-                    # Get date from slot - prefer full_date (YYYY-MM-DD format)
                     date_str = slot.get("full_date")
-                    
-                    # If full_date not available, try to parse from date field or use today
                     if not date_str:
                         date_str = slot.get("date")
-                        # If date is formatted like "Tuesday, December 16", we need to extract or use today
                         if date_str and not date_str.startswith("202"):
-                            # It's a formatted date, use today as fallback
-                            # In production, you might want to parse this, but for now use today
                             date_str = datetime.now().strftime("%Y-%m-%d")
-                    
-                    # Final fallback to today
                     if not date_str:
                         date_str = datetime.now().strftime("%Y-%m-%d")
-                    
-                    # Convert this slot to user timezone
+
                     try:
                         converted_slot = convert_slot_to_timezone(
-                            slot,
-                            date_str,
+                            slot, date_str,
                             from_tz=DEFAULT_CLINIC_TIMEZONE,
                             to_tz=session["timezone"]
                         )
                         converted_slots.append(converted_slot)
                     except Exception as slot_error:
-                        print(f"⚠️ Error converting slot to timezone: {slot_error}, using original slot")
-                        # Add timezone info but keep original times
+                        logger.warning("Error converting slot timezone", extra={"error": str(slot_error)})
                         slot["timezone"] = session["timezone"]
                         converted_slots.append(slot)
-                
+
                 available_slots = converted_slots
             except Exception as e:
-                print(f"⚠️ Error converting slots to timezone: {e}")
-                # Continue with original slots if conversion fails
-                # Add timezone info to slots anyway
+                logger.warning("Error converting slots to timezone", extra={"error": str(e)})
                 for slot in available_slots:
                     slot["timezone"] = session.get("timezone")
-        
+
         return ChatResponse(
             message=response["message"],
             context=session["context"],
             suggestions=response.get("suggestions", []),
             appointment_details=response.get("appointment_details"),
-            available_slots=available_slots  # Include structured slots for UI (timezone converted)
+            available_slots=available_slots
         )
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ Error in chat endpoint: {str(e)}")
+        logger.error("Error in chat endpoint", extra={"error": str(e)}, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -264,35 +276,8 @@ async def get_availability(
     appointment_type: str = "consultation",
     time_preference: Optional[str] = None
 ):
-    """
-    Get available time slots for a specific date
-    
-    Uses the AvailabilityTool for better error handling and filtering.
-    
-    Args:
-        date: Date in YYYY-MM-DD format
-        appointment_type: Type of appointment (can be key like "consultation" or display name)
-        time_preference: Optional time preference filter ("morning", "afternoon", "evening")
-    
-    Returns:
-        Dictionary with available slots:
-        {
-            "date": "YYYY-MM-DD",
-            "appointment_type": "Appointment Type Name",
-            "available_slots": [
-                {
-                    "start_time": "09:00 AM",
-                    "end_time": "09:30 AM",
-                    "available": True,
-                    "raw_time": "09:00"
-                },
-                ...
-            ],
-            "message": "Optional message" (if no slots found)
-        }
-    """
+    """Get available time slots for a specific date (public endpoint)."""
     try:
-        # Use availability_tool for better error handling and filtering
         availability = await availability_tool.get_available_slots(
             date=date,
             appointment_type=appointment_type,
@@ -300,11 +285,9 @@ async def get_availability(
         )
         return availability
     except ValueError as e:
-        # Client error (invalid input)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        # Server error
-        print(f"❌ Error in /api/availability: {str(e)}")
+        logger.error("Error in /api/availability", extra={"error": str(e)})
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -313,59 +296,31 @@ async def get_calendly_availability(
     date: str,
     appointment_type: str = "consultation"
 ):
-    """
-    Mock Calendly API endpoint for availability checking
-    
-    This endpoint matches the mock Calendly API specification:
-    - GET /api/calendly/availability
-    - Query params: date (YYYY-MM-DD), appointment_type (consultation|followup|physical|specialist)
-    
-    Args:
-        date: Date in YYYY-MM-DD format (e.g., "2024-01-15")
-        appointment_type: Type of appointment - "consultation" | "followup" | "physical" | "specialist" (or "special" which maps to "specialist")
-    
-    Returns:
-        JSON response with available slots:
-        {
-            "date": "2024-01-15",
-            "available_slots": [
-                {"start_time": "09:00", "end_time": "09:30", "available": true},
-                {"start_time": "09:30", "end_time": "10:00", "available": false},
-                ...
-            ]
-        }
-    """
+    """Mock Calendly API endpoint for availability checking (public)."""
     try:
-        # Use the Calendly client to get availability
         availability = await calendly_client.get_availability(
             date=date,
             appointment_type=appointment_type
         )
-        
-        # Transform to match the mock API format from the image
-        # Convert time format from "09:00 AM" to "09:00" (HH:MM)
+
         formatted_slots = []
         for slot in availability.get("available_slots", []):
-            # Extract raw_time or parse from start_time
             raw_time = slot.get("raw_time")
             if not raw_time:
-                # Try to parse from start_time (e.g., "09:00 AM" -> "09:00")
                 start_time_str = slot.get("start_time", "")
                 try:
                     dt = datetime.strptime(start_time_str, "%I:%M %p")
                     raw_time = dt.strftime("%H:%M")
-                except:
+                except Exception:
                     raw_time = start_time_str
-            
-            # Calculate end_time in HH:MM format
+
             end_time_str = slot.get("end_time", "")
             end_time_raw = None
             if end_time_str:
                 try:
                     dt = datetime.strptime(end_time_str, "%I:%M %p")
                     end_time_raw = dt.strftime("%H:%M")
-                except:
-                    # If parsing fails, try to calculate from start + duration
+                except Exception:
                     if raw_time:
                         start_hour, start_min = map(int, raw_time.split(":"))
                         duration = calendly_client.appointment_types.get(
@@ -376,7 +331,6 @@ async def get_calendly_availability(
                         end_min = end_min % 60
                         end_time_raw = f"{end_hour:02d}:{end_min:02d}"
             else:
-                # Calculate from start time + duration
                 if raw_time:
                     start_hour, start_min = map(int, raw_time.split(":"))
                     duration = calendly_client.appointment_types.get(
@@ -386,13 +340,13 @@ async def get_calendly_availability(
                     end_hour = start_hour + (end_min // 60)
                     end_min = end_min % 60
                     end_time_raw = f"{end_hour:02d}:{end_min:02d}"
-            
+
             formatted_slots.append({
                 "start_time": raw_time or "09:00",
                 "end_time": end_time_raw or "09:30",
                 "available": slot.get("available", True)
             })
-        
+
         return {
             "date": availability.get("date", date),
             "available_slots": formatted_slots
@@ -400,21 +354,16 @@ async def get_calendly_availability(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        print(f"❌ Error in /api/calendly/availability: {str(e)}")
+        logger.error("Error in /api/calendly/availability", extra={"error": str(e)})
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/book", response_model=AppointmentResponse)
-async def book_appointment(request: AppointmentRequest):
-    """
-    Book an appointment
-    
-    Args:
-        request: AppointmentRequest with booking details
-    
-    Returns:
-        AppointmentResponse with confirmation details
-    """
+async def book_appointment(
+    request: AppointmentRequest,
+    _user: dict = Depends(get_current_user),
+):
+    """Book an appointment (requires auth)."""
     try:
         booking = await calendly_client.create_booking(
             appointment_type=request.appointment_type,
@@ -431,8 +380,11 @@ async def book_appointment(request: AppointmentRequest):
 
 
 @app.delete("/api/appointments/{booking_id}")
-async def cancel_appointment(booking_id: str):
-    """Cancel an appointment"""
+async def cancel_appointment(
+    booking_id: str,
+    _user: dict = Depends(get_current_user),
+):
+    """Cancel an appointment (requires auth)."""
     try:
         result = await calendly_client.cancel_booking(booking_id)
         return result
@@ -443,32 +395,20 @@ async def cancel_appointment(booking_id: str):
 @app.post("/api/calendly/webhook")
 async def calendly_webhook(request: Request):
     """
-    Calendly webhook endpoint to receive booking events
-    
-    Calendly sends webhook events for:
-    - invitee.created: When a booking is confirmed
-    - invitee.canceled: When a booking is canceled
-    
-    Configure this URL in your Calendly account:
-    Settings -> Integrations -> Webhooks -> Add Webhook Subscription
+    Calendly webhook endpoint (no auth — called by Calendly).
+    Receives booking events: invitee.created, invitee.canceled
     """
     try:
-        # Get request details for debugging
         client_ip = request.client.host if request.client else "unknown"
-        user_agent = request.headers.get("user-agent", "unknown")
-        
-        # Get webhook payload
+
         body = await request.body()
-        
-        # Handle empty body - automatically sync all pending bookings
+
+        # Handle empty body - auto-sync pending bookings
         if not body or len(body) == 0:
-            print(f"⚠️  Empty webhook payload received from {client_ip}")
-            print(f"   🔄 Automatically syncing all pending bookings...")
-            
-            # Automatically sync all pending bookings
+            logger.info("Empty webhook payload, auto-syncing pending bookings", extra={"client_ip": client_ip})
+
             synced_count = 0
             try:
-                # Get all pending bookings from database
                 try:
                     from database import get_db
                     from services.booking_service import BookingService
@@ -482,112 +422,90 @@ async def calendly_webhook(request: Request):
                         from ..database import get_db
                         from ..services.booking_service import BookingService
                         from ..models.booking import BookingStatus
-                
+
                 db = next(get_db())
                 booking_service = BookingService(db, calendly_client)
-                
-                # Get all pending bookings from database
+
                 pending_db_bookings = booking_service.get_all_pending_bookings(limit=20)
-                print(f"   Found {len(pending_db_bookings)} pending bookings to sync")
-                
-                # Sync each pending booking
+                logger.info("Found pending bookings to sync", extra={"count": len(pending_db_bookings)})
+
                 for pending_booking in pending_db_bookings:
                     if pending_booking.patient_email and pending_booking.date:
-                        print(f"   🔄 Auto-syncing booking {pending_booking.id} for {pending_booking.patient_email}...")
                         synced = await calendly_client.sync_booking_by_email(
                             pending_booking.patient_email,
                             pending_booking.date
                         )
                         if synced:
                             synced_count += 1
-                            print(f"   ✅ Auto-synced booking {pending_booking.id}")
-                
+
                 db.close()
-                
+
                 return {
                     "status": "auto_synced",
                     "processed": True,
                     "synced_count": synced_count,
-                    "message": f"Empty webhook received. Automatically synced {synced_count} pending booking(s) from Calendly."
+                    "message": f"Auto-synced {synced_count} pending booking(s)."
                 }
             except Exception as sync_error:
-                print(f"   ⚠️  Auto-sync error: {sync_error}")
-                import traceback
-                traceback.print_exc()
-                return {
-                    "status": "error",
-                    "error": str(sync_error),
-                    "message": "Webhook received but auto-sync failed."
-                }
-        
-        # Try to parse JSON
+                logger.error("Auto-sync error", extra={"error": str(sync_error)})
+                return {"status": "error", "error": str(sync_error)}
+
+        # Parse JSON
         try:
             webhook_data = json.loads(body)
         except json.JSONDecodeError as e:
-            print(f"Invalid JSON in webhook payload: {str(e)}")
-            print(f"   Body content (first 500 chars): {body[:500]}")
+            logger.warning("Invalid JSON in webhook payload", extra={"error": str(e)})
             raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {str(e)}")
-        
-        print(f"\n{'='*60}")
-        print(f"📥 Received Calendly webhook:")
-        print(f"   Event: {webhook_data.get('event', 'unknown')}")
-        print(f"   Time: {webhook_data.get('time', 'unknown')}")
-        print(f"   Client IP: {client_ip}")
-        print(f"   User-Agent: {user_agent}")
-        print(f"   Payload keys: {list(webhook_data.keys())}")
-        
+
+        logger.info(
+            "Received Calendly webhook",
+            extra={
+                "event": webhook_data.get("event", "unknown"),
+                "client_ip": client_ip,
+            },
+        )
+
         # Process webhook event
         result = await calendly_client.process_webhook_event(webhook_data)
-        
-        # After processing webhook, automatically sync any remaining pending bookings
-        # This ensures bookings are confirmed even if webhook payload was incomplete
+
+        # Auto-sync remaining pending bookings after processing
         if result.get("processed"):
             try:
-                # Try to auto-sync remaining pending bookings
                 try:
                     from database import get_db
                     from services.booking_service import BookingService
-                    from models.booking import BookingStatus
                 except ImportError:
                     try:
                         from backend.database import get_db
                         from backend.services.booking_service import BookingService
-                        from backend.models.booking import BookingStatus
                     except ImportError:
                         from ..database import get_db
                         from ..services.booking_service import BookingService
-                        from ..models.booking import BookingStatus
-                
+
                 db = next(get_db())
                 booking_service = BookingService(db, calendly_client)
-                
-                # Get remaining pending bookings
                 pending_db_bookings = booking_service.get_all_pending_bookings(limit=10)
                 if pending_db_bookings:
-                    print(f"   🔄 Auto-syncing {len(pending_db_bookings)} remaining pending bookings...")
                     for pending_booking in pending_db_bookings:
                         if pending_booking.patient_email and pending_booking.date:
                             await calendly_client.sync_booking_by_email(
                                 pending_booking.patient_email,
                                 pending_booking.date
                             )
-                
                 db.close()
             except Exception as sync_error:
-                print(f"   ⚠️  Post-webhook auto-sync error: {sync_error}")
-        
-        # Return 200 OK to acknowledge receipt
-        response_message = result.get("message", "Webhook received but not processed")
+                logger.warning("Post-webhook auto-sync error", extra={"error": str(sync_error)})
+
+        response_message = result.get("message", "Webhook received")
         if result.get("processed"):
             response_message = result.get("message", "Webhook processed successfully")
         elif result.get("error"):
-            # Include error in message for debugging
             error_msg = result.get("error", "")
             if "404" in error_msg and "TEST" in str(webhook_data.get("payload", {})):
-                response_message = "Webhook received successfully! (Test mode: fake URIs detected - this is expected. Real Calendly webhooks will work correctly.)"
+                response_message = "Webhook received (test mode)."
             else:
-                response_message = f"Webhook received but processing failed: {error_msg}"
-        
+                response_message = f"Webhook processing failed: {error_msg}"
+
         return {
             "status": "received",
             "processed": result.get("processed", False),
@@ -595,116 +513,72 @@ async def calendly_webhook(request: Request):
             "message": response_message,
             "test_mode": result.get("test_mode", False)
         }
-        
+
     except json.JSONDecodeError as e:
-        print(f"❌ Invalid JSON in webhook payload: {str(e)}")
+        logger.error("Invalid webhook JSON", extra={"error": str(e)})
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ Error processing webhook: {str(e)}")
-        # Still return 200 to prevent Calendly from retrying
-        return {
-            "status": "error",
-            "error": str(e),
-            "message": "Webhook received but processing failed"
-        }
+        logger.error("Error processing webhook", extra={"error": str(e)})
+        return {"status": "error", "error": str(e), "message": "Webhook received but processing failed"}
 
 
 @app.get("/api/appointments/{booking_id}")
-async def get_appointment(booking_id: str):
-    """
-    Get appointment details by booking ID
-    
-    This endpoint returns the current status of a booking.
-    For pending bookings, it will check if webhook has confirmed it.
-    Also accepts Calendly invitee IDs to fetch bookings directly from Calendly.
-    
-    Note: Booking IDs are UUIDs from the database, ensuring persistence
-    across server restarts. Once a webhook confirms the booking,
-    it's moved to confirmed status in the database.
-    
-    For mock mode: Bookings are immediately confirmed.
-    For real Calendly API: Bookings start as "pending" until user completes booking in Calendly.
-    """
+async def get_appointment(
+    booking_id: str,
+    _user: dict = Depends(get_current_user),
+):
+    """Get appointment details by booking ID (requires auth)."""
     try:
-        print(f"\n📋 Getting appointment: {booking_id}")
-        
-        # ALWAYS check database first - booking IDs are UUIDs from database
-        # Only try Calendly API if database lookup fails
         booking = calendly_client.get_booking_by_id(booking_id)
-        
-        # If found in database, return it immediately
+
         if booking:
-            print(f"✅ Found booking in database: {booking_id}")
-            # Ensure booking_id is included in response
             if "booking_id" not in booking:
                 booking["booking_id"] = booking_id
-            
-            # If booking is pending, add sync option
+
             booking_status = booking.get("status", "unknown")
             if booking_status == "pending" and booking.get("patient_email"):
-                # Add a flag to indicate manual sync is available
                 booking["can_sync"] = True
-                booking["sync_message"] = "Click 'Check Status' to manually verify if your booking was completed in Calendly."
-            
-            # Add helpful status information
+                booking["sync_message"] = "Click 'Check Status' to verify if your booking was completed in Calendly."
+
             is_pending = booking_status == "pending"
-            
-            # Add status explanation
             if is_pending and not calendly_client.use_mock:
                 booking["status_explanation"] = (
                     "This booking is pending confirmation. "
-                    "Please complete your booking by clicking the scheduling link in your email or the link provided. "
-                    "Once you complete the booking in Calendly, it will be automatically confirmed via webhook."
+                    "Please complete your booking by clicking the scheduling link."
                 )
                 if booking.get("scheduling_link"):
                     booking["action_required"] = "Click the scheduling link to complete your booking"
             elif is_pending and calendly_client.use_mock:
-                # In mock mode, this shouldn't happen, but handle it
                 booking["status"] = "confirmed"
                 booking["status_explanation"] = "Booking confirmed (mock mode)"
-            
-            print(f"✅ Returning booking details (Status: {booking_status}, Mock: {calendly_client.use_mock})")
-            
-            # Return JSON response with proper headers
+
             from fastapi.responses import JSONResponse
             return JSONResponse(
                 content=booking,
-                headers={
-                    "Content-Type": "application/json",
-                    "Cache-Control": "no-cache",
-                }
+                headers={"Content-Type": "application/json", "Cache-Control": "no-cache"},
             )
-        
-        # Only if NOT found in database, try Calendly API as fallback
-        # This handles cases where someone passes a Calendly invitee ID directly
+
+        # Try Calendly invitee ID lookup as fallback
         import re
         uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        
+
         if re.match(uuid_pattern, booking_id.lower()):
-            # It might be a Calendly invitee ID, try to fetch from Calendly
-            print(f"📥 Not found in database, trying Calendly invitee ID lookup: {booking_id}")
             try:
                 booking = await calendly_client.get_booking_by_invitee_id(booking_id)
                 if booking:
-                    print(f"✅ Found booking via Calendly invitee ID")
-                    # Return JSON response
                     from fastapi.responses import JSONResponse
                     return JSONResponse(
                         content=booking,
-                        headers={
-                            "Content-Type": "application/json",
-                            "Cache-Control": "no-cache",
-                        }
+                        headers={"Content-Type": "application/json", "Cache-Control": "no-cache"},
                     )
             except Exception as e:
-                # Handle rate limits gracefully
                 if "429" in str(e) or "rate limit" in str(e).lower():
-                    print(f"⚠️  Calendly API rate limit hit, skipping invitee lookup")
+                    logger.warning("Calendly API rate limit hit")
                 else:
-                    print(f"⚠️  Error fetching from Calendly: {e}")
-        
-        # If we reach here, booking was not found in database or Calendly
-        # Provide helpful error message
+                    logger.warning("Error fetching from Calendly", extra={"error": str(e)})
+
         error_detail = {
             "error": "Booking not found",
             "booking_id": booking_id,
@@ -715,104 +589,76 @@ async def get_appointment(booking_id: str):
                 "Wait for the booking to be confirmed via webhook"
             ]
         }
-        
-        # Include booking statistics for debugging
+
         error_detail["system_status"] = {
             "pending_bookings_count": len(calendly_client.pending_bookings),
             "confirmed_bookings_count": len(calendly_client.real_bookings),
             "using_mock": calendly_client.use_mock,
-            "mock_bookings_count": len(calendly_client.mock_bookings) if hasattr(calendly_client, 'mock_bookings') else 0
         }
-        
+
         raise HTTPException(status_code=404, detail=error_detail)
-        
+
     except HTTPException:
         raise
     except Exception as e:
-        print(f"❌ Error getting appointment {booking_id}: {str(e)}")
+        logger.error("Error getting appointment", extra={"booking_id": booking_id, "error": str(e)})
         raise HTTPException(status_code=500, detail=f"Error retrieving booking: {str(e)}")
 
 
 @app.post("/api/appointments/{booking_id}/sync")
-async def sync_appointment(booking_id: str):
-    """
-    Manually sync a pending booking with Calendly API
-    This checks Calendly directly to see if the booking was completed,
-    even if the webhook hasn't arrived yet.
-    """
+async def sync_appointment(
+    booking_id: str,
+    _user: dict = Depends(get_current_user),
+):
+    """Manually sync a pending booking with Calendly API (requires auth)."""
     try:
-        print(f"\n🔄 Syncing booking: {booking_id}")
-        
-        # Get current booking
+        logger.info("Syncing booking", extra={"booking_id": booking_id})
+
         booking = calendly_client.get_booking_by_id(booking_id)
         if not booking:
             raise HTTPException(status_code=404, detail=f"Booking {booking_id} not found")
-        
-        # If already confirmed, no need to sync
+
         if booking.get("status") == "confirmed":
-            return {
-                "success": True,
-                "message": "Booking is already confirmed",
-                "booking": booking
-            }
-        
-        # Get patient email and date for matching
+            return {"success": True, "message": "Booking is already confirmed", "booking": booking}
+
         patient_email = booking.get("patient_email")
         booking_date = booking.get("date")
-        
+
         if not patient_email:
-            raise HTTPException(status_code=400, detail="Cannot sync: patient email not found in booking")
-        
-        # Try to find booking in Calendly by checking recent events
-        print(f"   Searching Calendly for email: {patient_email}, date: {booking_date}")
-        
-        # Use the sync method from calendly_integration
+            raise HTTPException(status_code=400, detail="Cannot sync: patient email not found")
+
         synced_booking = await calendly_client.sync_booking_by_email(patient_email, booking_date)
-        
+
         if synced_booking:
-            print(f"   ✅ Found booking in Calendly, updating status")
-            # Ensure booking_id is set for frontend compatibility
             if "booking_id" not in synced_booking or not synced_booking.get("booking_id"):
-                synced_booking["booking_id"] = booking_id  # Keep original booking_id
-            
-            # Ensure all required fields are present
+                synced_booking["booking_id"] = booking_id
             if "time" not in synced_booking and "start_time" in synced_booking:
                 synced_booking["time"] = synced_booking.get("start_time", "")
-            
+
             return {
                 "success": True,
-                "message": "Booking found in Calendly and synced successfully",
+                "message": "Booking synced successfully",
                 "booking": synced_booking,
                 "was_pending": booking.get("status") == "pending"
             }
         else:
             return {
                 "success": False,
-                "message": "Booking not found in Calendly. Please complete your booking using the scheduling link.",
+                "message": "Booking not found in Calendly. Please complete using the scheduling link.",
                 "booking": booking,
                 "scheduling_link": booking.get("scheduling_link")
             }
-            
+
     except HTTPException:
         raise
     except Exception as e:
-        print(f"❌ Error syncing booking: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error("Error syncing booking", extra={"booking_id": booking_id, "error": str(e)})
         raise HTTPException(status_code=500, detail=f"Error syncing booking: {str(e)}")
 
 
 @app.get("/api/faq/search")
 async def search_faq(query: str):
-    """
-    Search FAQ knowledge base
-    
-    Args:
-        query: Search query
-    
-    Returns:
-        Relevant FAQ answers
-    """
+    """Search FAQ knowledge base (public endpoint)."""
     try:
         results = await faq_retriever.search(query, top_k=3)
         return {"results": results}
@@ -824,19 +670,10 @@ async def search_faq(query: str):
 async def test_calendly(
     test_availability: bool = False,
     event_type: Optional[str] = None,
-    date: Optional[str] = None
+    date: Optional[str] = None,
+    _user: dict = Depends(get_current_user),
 ):
-    """
-    Diagnostic endpoint to test Calendly API connectivity and configuration
-    
-    Args:
-        test_availability: If True, also test availability for a specific event type
-        event_type: Event type to test availability for (required if test_availability=True)
-        date: Date to test availability for in YYYY-MM-DD format (required if test_availability=True)
-    
-    Returns:
-        Diagnostic information about Calendly connection and configuration
-    """
+    """Diagnostic endpoint to test Calendly connectivity (requires auth)."""
     try:
         result = {
             "api_key_configured": bool(calendly_client.api_key),
@@ -844,27 +681,24 @@ async def test_calendly(
             "using_mock": calendly_client.use_mock,
             "configured_event_types": {}
         }
-        
-        # Show configured event types
+
         for key, config in calendly_client.appointment_types.items():
             result["configured_event_types"][key] = {
                 "name": config["name"],
                 "duration": config["duration"],
                 "uuid": config["uuid"]
             }
-        
-        # Test API connectivity if API key is configured
+
         if calendly_client.api_key:
             try:
                 event_types = await calendly_client.fetch_event_types()
                 result["api_connection"] = "success"
                 result["calendly_event_types"] = event_types
                 result["calendly_event_types_count"] = len(event_types)
-                
-                # Compare configured UUIDs with actual Calendly event types
+
                 actual_uuids = {et["uuid"] for et in event_types}
                 configured_uuids = {config["uuid"] for config in calendly_client.appointment_types.values()}
-                
+
                 result["uuid_validation"] = {
                     "configured_uuids": list(configured_uuids),
                     "actual_uuids": list(actual_uuids),
@@ -872,45 +706,32 @@ async def test_calendly(
                     "missing_in_calendly": list(configured_uuids - actual_uuids),
                     "not_configured": list(actual_uuids - configured_uuids)
                 }
-                
             except Exception as e:
                 result["api_connection"] = "failed"
                 result["api_error"] = str(e)
         else:
             result["api_connection"] = "not_configured"
-            result["message"] = "CALENDLY_API_KEY not set in environment variables"
-        
-        # Test availability if requested
+
         if test_availability:
             if not event_type or not date:
                 raise HTTPException(
                     status_code=400,
-                    detail="event_type and date parameters are required when test_availability=true"
+                    detail="event_type and date required when test_availability=true"
                 )
-            
             try:
-                # Use availability_tool for better error handling
-                availability = await availability_tool.get_available_slots(
-                    date=date,
-                    appointment_type=event_type
-                )
+                availability = await availability_tool.get_available_slots(date=date, appointment_type=event_type)
                 result["availability_test"] = {
                     "success": True,
-                    "date": date,
-                    "event_type": event_type,
                     "slots_found": len(availability.get("available_slots", [])),
                     "response": availability,
-                    "using_availability_tool": True
                 }
             except Exception as e:
-                result["availability_test"] = {
-                    "success": False,
-                    "error": str(e),
-                    "error_type": type(e).__name__
-                }
-        
+                result["availability_test"] = {"success": False, "error": str(e)}
+
         return result
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -919,29 +740,15 @@ async def test_calendly(
 async def test_availability_tool(
     date: Optional[str] = None,
     appointment_type: str = "consultation",
-    time_preference: Optional[str] = None
+    time_preference: Optional[str] = None,
+    _user: dict = Depends(get_current_user),
 ):
-    """
-    Test endpoint for the AvailabilityTool
-    
-    This endpoint helps verify that the availability tool is working correctly
-    with the Calendly API integration.
-    
-    Args:
-        date: Date in YYYY-MM-DD format (defaults to tomorrow if not provided)
-        appointment_type: Type of appointment to test (default: "consultation")
-        time_preference: Optional time preference filter ("morning", "afternoon", "evening")
-    
-    Returns:
-        Test results with detailed information about the availability check
-    """
+    """Test endpoint for the AvailabilityTool (requires auth)."""
     try:
-        # Default to tomorrow if date not provided
         if not date:
-            from datetime import timedelta
             tomorrow = datetime.now() + timedelta(days=1)
             date = tomorrow.strftime("%Y-%m-%d")
-        
+
         result = {
             "test_date": date,
             "appointment_type": appointment_type,
@@ -949,42 +756,25 @@ async def test_availability_tool(
             "calendly_client_status": {
                 "api_key_configured": bool(calendly_client.api_key),
                 "using_mock": calendly_client.use_mock,
-                "user_url_configured": bool(calendly_client.user_url)
             }
         }
-        
-        # Test availability check
+
         try:
             availability = await availability_tool.get_available_slots(
-                date=date,
-                appointment_type=appointment_type,
-                time_preference=time_preference
+                date=date, appointment_type=appointment_type, time_preference=time_preference
             )
-            
             result["availability_check"] = {
                 "success": True,
                 "slots_found": len(availability.get("available_slots", [])),
-                "appointment_type_name": availability.get("appointment_type", ""),
-                "has_message": "message" in availability,
-                "sample_slots": availability.get("available_slots", [])[:3]  # First 3 slots
+                "sample_slots": availability.get("available_slots", [])[:3]
             }
-            
-            if availability.get("message"):
-                result["availability_check"]["message"] = availability.get("message")
-                
         except Exception as e:
-            result["availability_check"] = {
-                "success": False,
-                "error": str(e),
-                "error_type": type(e).__name__
-            }
-        
-        # Test date range check (next 3 days)
+            result["availability_check"] = {"success": False, "error": str(e)}
+
         try:
-            from datetime import timedelta
             start_date = datetime.strptime(date, "%Y-%m-%d")
             end_date = start_date + timedelta(days=2)
-            
+
             range_slots = await availability_tool.get_slots_for_date_range(
                 start_date=date,
                 end_date=end_date.strftime("%Y-%m-%d"),
@@ -992,23 +782,16 @@ async def test_availability_tool(
                 max_slots=5,
                 time_preference=time_preference
             )
-            
             result["date_range_check"] = {
                 "success": True,
-                "start_date": date,
-                "end_date": end_date.strftime("%Y-%m-%d"),
                 "slots_found": len(range_slots),
                 "sample_slots": range_slots[:3]
             }
         except Exception as e:
-            result["date_range_check"] = {
-                "success": False,
-                "error": str(e),
-                "error_type": type(e).__name__
-            }
-        
+            result["date_range_check"] = {"success": False, "error": str(e)}
+
         return result
-        
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Test failed: {str(e)}")
 
@@ -1017,6 +800,6 @@ if __name__ == "__main__":
     uvicorn.run(
         "main:app",
         host="0.0.0.0",
-        port=8000,
+        port=int(os.getenv("BACKEND_PORT", "8000")),
         reload=True
     )

@@ -9,57 +9,64 @@ from typing import List, Optional
 from datetime import datetime
 
 try:
-    # Try relative imports first (when running from backend directory)
-    from ..database import get_db
-    from ..services.booking_service import BookingService
-    from ..models.booking import BookingStatus
-    from ..api.calendly_integration import CalendlyClient
-    from ..models.schemas import AppointmentRequest
+    from database import get_db
+    from services.booking_service import BookingService
+    from models.booking import BookingStatus
+    from api.calendly_integration import CalendlyClient
+    from models.schemas import AppointmentRequest
 except ImportError:
-    # Fallback to absolute imports (when running from project root)
-    from backend.database import get_db
-    from backend.services.booking_service import BookingService
-    from backend.models.booking import BookingStatus
-    from backend.api.calendly_integration import CalendlyClient
-    from backend.models.schemas import AppointmentRequest
+    try:
+        from ..database import get_db
+        from ..services.booking_service import BookingService
+        from ..models.booking import BookingStatus
+        from ..api.calendly_integration import CalendlyClient
+        from ..models.schemas import AppointmentRequest
+    except ImportError:
+        from backend.database import get_db
+        from backend.services.booking_service import BookingService
+        from backend.models.booking import BookingStatus
+        from backend.api.calendly_integration import CalendlyClient
+        from backend.models.schemas import AppointmentRequest
 
 router = APIRouter(prefix="/api/bookings", tags=["bookings"])
 
 
-def get_booking_service(
-    db: Session = Depends(get_db),
-    calendly_client: CalendlyClient = None
-):
-    """Dependency to get BookingService or InMemoryBookingService"""
-    if calendly_client is None:
+def _get_calendly_client():
+    """Get the global CalendlyClient instance."""
+    try:
+        from main import calendly_client
+        return calendly_client
+    except ImportError:
         try:
             from backend.main import calendly_client
+            return calendly_client
         except ImportError:
-            try:
-                from main import calendly_client
-            except ImportError:
-                # Fallback: create a new client
-                calendly_client = CalendlyClient()
-    
-    # Check if database connection is working
+            return CalendlyClient()
+
+
+def get_booking_service(db: Session = Depends(get_db)):
+    """Dependency to get BookingService or InMemoryBookingService"""
+    client = _get_calendly_client()
+
     try:
-        from ..database import check_db_connection
+        from database import check_db_connection
     except ImportError:
         try:
             from backend.database import check_db_connection
         except ImportError:
             check_db_connection = lambda: False
-    
-    # Use in-memory service if database is not available
+
     if not check_db_connection():
         try:
-            from ..services.in_memory_booking_service import InMemoryBookingService
+            from services.in_memory_booking_service import InMemoryBookingService
         except ImportError:
-            from backend.services.in_memory_booking_service import InMemoryBookingService
-        return InMemoryBookingService(calendly_client)
-    
-    # Use database service
-    return BookingService(db, calendly_client)
+            try:
+                from backend.services.in_memory_booking_service import InMemoryBookingService
+            except ImportError:
+                from ..services.in_memory_booking_service import InMemoryBookingService
+        return InMemoryBookingService(client)
+
+    return BookingService(db, client)
 
 
 @router.post("")
@@ -73,11 +80,10 @@ async def create_booking(
     Returns booking with UUID (not TEMP ID)
     """
     try:
-        # Get Calendly client
-        from backend.main import calendly_client
-        
+        client = _get_calendly_client()
+
         # Create Calendly scheduling link
-        calendly_result = await calendly_client.create_booking(
+        calendly_result = await client.create_booking(
             appointment_type=request.appointment_type,
             date=request.date,
             start_time=request.start_time,
@@ -88,8 +94,8 @@ async def create_booking(
         )
         
         # Get appointment type config
-        normalized_type = calendly_client._normalize_appointment_type(request.appointment_type)
-        appt_config = calendly_client.appointment_types[normalized_type]
+        normalized_type = client._normalize_appointment_type(request.appointment_type)
+        appt_config = client.appointment_types[normalized_type]
         
         # Create booking in database
         booking = booking_service.create_booking(

@@ -12,6 +12,7 @@ pytz==2024.1
 sqlalchemy==2.0.23
 pymysql==1.1.0  # MySQL adapter
 cryptography==41.0.7  # Required for PyMySQL SSL support
+alembic>=1.13.0
 
 # RAG-specific
 # Pin numpy to < 2.0 for ChromaDB compatibility
@@ -19,4 +20,11 @@ numpy<2.0.0
 chromadb==0.4.22
 openai==1.10.0
 sentence-transformers==2.3.1
+
+# Phase 1: Production stabilization
+python-json-logger>=2.0.0  # Structured JSON logging
+redis[hiredis]>=5.0.0  # Redis sessions & rate limiting
+python-jose[cryptography]>=3.3.0  # JWT authentication
+passlib[bcrypt]>=1.7.4  # Password hashing
+bcrypt==4.0.1  # Pin for passlib compatibility
 

@@ -3,6 +3,7 @@ Chat API endpoint handlers
 Additional chat-related endpoints and utilities
 """
 
+import logging
 from typing import Dict, Any, List, Optional
 from fastapi import HTTPException
 from datetime import datetime
@@ -11,6 +12,8 @@ from models.schemas import ChatRequest, ChatResponse
 from agent.scheduling_agent import SchedulingAgent
 from rag.faq_rag import FAQRetriever
 from api.calendly_integration import CalendlyClient
+
+logger = logging.getLogger(__name__)
 
 
 class ChatHandler:
@@ -98,7 +101,7 @@ class ChatHandler:
             )
             
         except Exception as e:
-            print(f"❌ Error processing chat: {str(e)}")
+            logger.error("Error processing chat", extra={"error": str(e)}, exc_info=True)
             raise HTTPException(status_code=500, detail=f"Error processing message: {str(e)}")
     
     async def get_session_history(

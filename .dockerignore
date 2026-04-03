@@ -1,0 +1,16 @@
+__pycache__
+*.pyc
+*.pyo
+.git
+.gitignore
+.env
+*.db
+data/vectordb/
+data/appointments.db
+.venv
+venv
+node_modules
+.pytest_cache
+*.egg-info
+.mypy_cache
+.ruff_cache

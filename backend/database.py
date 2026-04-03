@@ -4,6 +4,7 @@ Configured for MySQL (can fallback to SQLite for development)
 """
 
 import os
+import logging
 from pathlib import Path
 from urllib.parse import urlparse, quote_plus, unquote
 from dotenv import load_dotenv
@@ -13,12 +14,13 @@ from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.pool import NullPool
 from typing import Generator
 
+logger = logging.getLogger(__name__)
+
 # Load environment variables from .env file
-# Try multiple paths to find .env file (project root or backend/)
 env_paths = [
-    Path(__file__).parent.parent / ".env",  # Project root
-    Path(__file__).parent / ".env",        # Backend directory
-    Path(".env"),                           # Current directory
+    Path(__file__).parent.parent / ".env",
+    Path(__file__).parent / ".env",
+    Path(".env"),
 ]
 
 env_loaded = False
@@ -26,13 +28,12 @@ for env_path in env_paths:
     if env_path.exists():
         load_dotenv(dotenv_path=env_path, override=True)
         env_loaded = True
-        print(f"✅ Loaded .env from: {env_path}")
+        logger.info("Loaded .env", extra={"path": str(env_path)})
         break
 
 if not env_loaded:
-    # Fallback: try loading from current directory
     load_dotenv(override=True)
-    print("⚠️  Using default .env loading (may not find correct file)")
+    logger.warning("Using default .env loading")
 
 # Ensure data directory exists (for SQLite fallback)
 data_dir = Path("./data")
@@ -53,12 +54,7 @@ if not DATABASE_URL:
     db_name = os.getenv("DB_NAME", "appointments_db")
     
     # Debug: Print what we're using
-    print(f"🔍 Database Configuration:")
-    print(f"   Host: {db_host}")
-    print(f"   Port: {db_port}")
-    print(f"   User: {db_user}")
-    print(f"   Database: {db_name}")
-    print(f"   Password: {'<set>' if db_password else '<not set>'}")
+    logger.info("Database config", extra={"host": db_host, "port": db_port, "user": db_user, "database": db_name})
     
     if db_password:
         # URL encode password to handle special characters
@@ -69,8 +65,7 @@ if not DATABASE_URL:
     else:
         # Fallback to SQLite if no MySQL credentials
         DATABASE_URL = "sqlite:///./data/appointments.db"
-        print("⚠️  No MySQL password found, using SQLite for development")
-        print("   To use MySQL, set DB_PASSWORD in .env file")
+        logger.warning("No MySQL password found, using SQLite for development")
 
 # Try to connect to MySQL, fallback to SQLite if it fails
 USE_SQLITE = False
@@ -86,10 +81,9 @@ if DATABASE_URL and (DATABASE_URL.startswith("mysql") or DATABASE_URL.startswith
         with test_engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         test_engine.dispose()
-        print(f"✅ MySQL connection successful")
+        logger.info("MySQL connection successful")
     except Exception as e:
-        print(f"⚠️  MySQL connection failed: {str(e)}")
-        print("   Falling back to SQLite for demo mode")
+        logger.warning("MySQL connection failed, falling back to SQLite", extra={"error": str(e)})
         DATABASE_URL = "sqlite:///./data/appointments.db"
         USE_SQLITE = True
 
@@ -108,7 +102,7 @@ if DATABASE_URL and (DATABASE_URL.startswith("mysql") or DATABASE_URL.startswith
     except Exception as e:
         # If parsing fails, just use generic info
         db_info = "MySQL"
-        print(f"⚠️  Could not parse database URL for logging: {e}")
+        logger.debug("Could not parse database URL for logging")
 
 # Create engine with appropriate configuration
 if DATABASE_URL.startswith("sqlite"):
@@ -119,7 +113,7 @@ if DATABASE_URL.startswith("sqlite"):
         echo=os.getenv("DEBUG", "False").lower() == "true",
         pool_pre_ping=True  # Verify connections before using
     )
-    print("📦 Using SQLite database")
+    logger.info("Using SQLite database")
 else:
     # MySQL configuration
     # Use connection pooling for better performance
@@ -131,7 +125,7 @@ else:
         pool_recycle=3600,  # Recycle connections after 1 hour
         echo=os.getenv("DEBUG", "False").lower() == "true"
     )
-    print(f"🐬 Using MySQL database: {db_info}")
+    logger.info("Using MySQL database", extra={"db_info": db_info})
 
 # Create session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -198,7 +192,7 @@ def init_db():
                 try:
                     from backend.models.booking import Booking
                 except ImportError:
-                    print("⚠️  Could not import Booking model - database features disabled")
+                    logger.warning("Could not import Booking model - database features disabled")
                     return False
         
         # Create all tables
@@ -210,20 +204,16 @@ def init_db():
         tables = inspector.get_table_names()
         
         if "bookings" in tables:
-            print("✅ Database initialized - 'bookings' table created")
+            logger.info("Database initialized - bookings table ready")
             global _db_connection_working
             _db_connection_working = True
             return True
         else:
-            print("⚠️  Database initialized but 'bookings' table not found")
-            print(f"   Available tables: {tables}")
+            logger.warning("Database initialized but bookings table not found", extra={"tables": tables})
             _db_connection_working = True  # Connection works, just missing table
             return True
             
     except Exception as e:
-        print(f"⚠️  Database initialization failed: {str(e)}")
-        print("   Continuing in demo mode without database")
-        import traceback
-        traceback.print_exc()
+        logger.error("Database initialization failed", extra={"error": str(e)}, exc_info=True)
         return False
 
