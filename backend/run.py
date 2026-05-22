@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Quick start script for the appointment scheduling agent
+Quick start script for Reva — AI Front Desk
 """
 
 import os
@@ -20,7 +20,7 @@ if __name__ == "__main__":
     port = int(os.getenv("BACKEND_PORT", 8000))
     host = os.getenv("BACKEND_HOST", "0.0.0.0")
     
-    print(f"🚀 Starting Medical Appointment Scheduling Agent...")
+    print(f"🚀 Starting Reva — AI Front Desk...")
     print(f"📡 Server will be available at http://{host}:{port}")
     print(f"📚 API docs at http://{host}:{port}/docs")
     

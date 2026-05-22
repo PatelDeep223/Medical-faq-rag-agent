@@ -168,8 +168,8 @@ export default function AppointmentConfirmation({
                       disabled={isCompleting}
                       className={`inline-flex items-center gap-2 px-4 py-2 rounded-md font-medium transition-colors ${
                         isCompleting
-                          ? 'bg-blue-400 cursor-not-allowed text-white'
-                          : 'bg-blue-600 hover:bg-blue-700 text-white'
+                          ? 'bg-primary-400 cursor-not-allowed text-white'
+                          : 'bg-primary-600 hover:bg-primary-700 text-white'
                       }`}
                     >
                       {isCompleting ? (

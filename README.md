@@ -1,6 +1,6 @@
-# Medical Appointment Scheduling Agent
+# Reva — AI Front Desk
 
-An intelligent conversational AI agent that helps patients schedule medical appointments through Calendly integration. The agent understands available time slots, asks relevant questions, answers FAQs using RAG (Retrieval-Augmented Generation), and handles scheduling intelligently.
+Reva is an intelligent conversational AI front desk that helps patients book medical appointments through Calendly integration. Reva understands available time slots, asks relevant questions, answers FAQs using RAG (Retrieval-Augmented Generation), and handles scheduling intelligently.
 
 ## Features
 

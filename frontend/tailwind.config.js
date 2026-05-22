@@ -8,18 +8,31 @@ module.exports = {
   theme: {
     extend: {
       colors: {
+        // Reva teal — single brand system (unifies chat widget + landing)
         primary: {
-          50: '#f0f9ff',
-          100: '#e0f2fe',
-          200: '#bae6fd',
-          300: '#7dd3fc',
-          400: '#38bdf8',
-          500: '#0ea5e9',
-          600: '#0284c7',
-          700: '#0369a1',
-          800: '#075985',
-          900: '#0c4a6e',
+          50: '#ecfeff',
+          100: '#cffafe',
+          200: '#a5f3f5',
+          300: '#67e5ea',
+          400: '#1AC8D0', // --reva-teal-400 · gradient start
+          500: '#12B0BC', // --reva-teal-500 · hover / mid
+          600: '#0B93A6', // --reva-teal-600 · solid primary / gradient end
+          700: '#0a7d8e',
+          800: '#0c6675',
+          900: '#0e5562',
         },
+        accent: {
+          50: '#ecfeff',
+          100: '#cffafe',
+          400: '#1AC8D0',
+          500: '#16C2CB', // --reva-accent · wordmark accent dot
+          600: '#0B93A6',
+          700: '#0a7d8e',
+        },
+        ink: '#0A1628', // --reva-ink · dark sections / wordmark
+      },
+      fontFamily: {
+        sans: ['var(--font-inter)', 'system-ui', 'sans-serif'],
       },
       animation: {
         'slide-up': 'slideUp 0.3s ease-out',
@@ -39,4 +52,3 @@ module.exports = {
   },
   plugins: [],
 }
-

@@ -1,7 +1,8 @@
 'use client'
 
+import Image from 'next/image'
 import { ChatMessage as ChatMessageType } from '@/lib/api'
-import { User, Bot } from 'lucide-react'
+import { User } from 'lucide-react'
 
 interface ChatMessageProps {
   message: ChatMessageType
@@ -13,8 +14,8 @@ export default function ChatMessage({ message }: ChatMessageProps) {
   return (
     <div className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}>
       {!isUser && (
-        <div className="flex-shrink-0 w-8 h-8 bg-primary-100 rounded-full flex items-center justify-center">
-          <Bot size={18} className="text-primary-600" />
+        <div className="flex-shrink-0 w-8 h-8 rounded-lg overflow-hidden">
+          <Image src="/logo.png" alt="Reva" width={32} height={32} />
         </div>
       )}
 

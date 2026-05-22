@@ -3,27 +3,25 @@
 @tailwind utilities;
 
 :root {
-  --foreground-rgb: 0, 0, 0;
-  --background-start-rgb: 214, 219, 220;
-  --background-end-rgb: 255, 255, 255;
+  --foreground-rgb: 15, 23, 42;
+  --background-rgb: 255, 255, 255;
+
+  /* Reva brand tokens — single source of truth */
+  --reva-teal-400: #1AC8D0; /* gradient start */
+  --reva-teal-500: #12B0BC; /* hover / mid */
+  --reva-teal-600: #0B93A6; /* gradient end / solid primary */
+  --reva-ink: #0A1628;      /* dark sections / wordmark */
+  --reva-accent: #16C2CB;   /* wordmark accent dot */
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --foreground-rgb: 255, 255, 255;
-    --background-start-rgb: 0, 0, 0;
-    --background-end-rgb: 0, 0, 0;
-  }
+html {
+  scroll-behavior: smooth;
 }
 
 body {
   color: rgb(var(--foreground-rgb));
-  background: linear-gradient(
-      to bottom,
-      transparent,
-      rgb(var(--background-end-rgb))
-    )
-    rgb(var(--background-start-rgb));
+  background: rgb(var(--background-rgb));
+  -webkit-font-smoothing: antialiased;
 }
 
 /* Custom scrollbar for chat */
@@ -32,16 +30,69 @@ body {
 }
 
 .chat-scrollbar::-webkit-scrollbar-track {
-  background: #f1f1f1;
+  background: #f1f5f9;
   border-radius: 10px;
 }
 
 .chat-scrollbar::-webkit-scrollbar-thumb {
-  background: #888;
+  background: #cbd5e1;
   border-radius: 10px;
 }
 
 .chat-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #555;
+  background: #94a3b8;
 }
 
+/* Showcase utilities */
+.gradient-text {
+  background: linear-gradient(135deg, var(--reva-teal-400) 0%, var(--reva-teal-600) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* Reva primary gradient */
+.reva-gradient {
+  background: linear-gradient(135deg, var(--reva-teal-400) 0%, var(--reva-teal-600) 100%);
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.grid-bg {
+  background-image:
+    linear-gradient(rgba(11, 147, 166, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(11, 147, 166, 0.07) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+.section-fade {
+  animation: fadeUp 0.7s ease-out both;
+}
+
+@keyframes fadeUp {
+  0% { opacity: 0; transform: translateY(24px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-10px); }
+}
+
+.animate-float {
+  animation: float 5s ease-in-out infinite;
+}
+
+@keyframes blob {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(28px, -34px) scale(1.08); }
+  66% { transform: translate(-22px, 18px) scale(0.94); }
+}
+
+.animate-blob {
+  animation: blob 14s ease-in-out infinite;
+}

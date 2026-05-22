@@ -1,5 +1,5 @@
 """
-Medical Appointment Scheduling Agent - Main Application
+Reva — AI Front Desk - Main Application
 FastAPI backend with Calendly integration and RAG-based FAQ system
 """
 
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
     global db_available
 
-    logger.info("Starting Medical Appointment Scheduling Agent")
+    logger.info("Starting Reva — AI Front Desk")
 
     # Initialize Redis
     await init_redis()
@@ -89,8 +89,8 @@ async def lifespan(app: FastAPI):
 
 # Initialize FastAPI app
 app = FastAPI(
-    title="Medical Appointment Scheduling Agent",
-    description="AI-powered conversational agent for medical appointment scheduling",
+    title="Reva — AI Front Desk API",
+    description="Reva is an AI front desk for clinics — a conversational agent for medical appointment scheduling",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -142,7 +142,7 @@ async def root():
     """Health check endpoint (no auth required)"""
     return {
         "status": "healthy",
-        "service": "Medical Appointment Scheduling Agent",
+        "service": "Reva — AI Front Desk",
         "version": "1.0.0",
         "auth_enabled": AUTH_ENABLED,
     }

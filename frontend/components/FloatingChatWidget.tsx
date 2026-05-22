@@ -1,7 +1,8 @@
 'use client'
 
 import { useState, useRef, useEffect, forwardRef, useImperativeHandle } from 'react'
-import { MessageCircle, X, Send, Minimize2 } from 'lucide-react'
+import Image from 'next/image'
+import { X, Minimize2 } from 'lucide-react'
 import ChatMessage from './ChatMessage'
 import ChatInput from './ChatInput'
 // SuggestionButtons removed - using natural LLM conversation instead
@@ -257,10 +258,10 @@ const FloatingChatWidget = forwardRef<FloatingChatWidgetRef>((props, ref) => {
     return (
       <button
         onClick={() => setIsOpen(true)}
-        className="fixed bottom-6 right-6 w-16 h-16 bg-primary-600 hover:bg-primary-700 text-white rounded-full shadow-lg flex items-center justify-center transition-all duration-300 hover:scale-110 z-50"
-        aria-label="Open chat"
+        className="fixed bottom-6 right-6 w-16 h-16 rounded-2xl shadow-lg shadow-primary-600/30 overflow-hidden transition-all duration-300 hover:scale-110 z-50"
+        aria-label="Chat with Reva"
       >
-        <MessageCircle size={28} />
+        <Image src="/logo.png" alt="Reva" width={64} height={64} priority />
       </button>
     )
   }
@@ -273,22 +274,27 @@ const FloatingChatWidget = forwardRef<FloatingChatWidgetRef>((props, ref) => {
       }`}
     >
       {/* Header */}
-      <div className="bg-primary-600 text-white p-4 rounded-t-lg flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <MessageCircle size={20} />
-          <h3 className="font-semibold">Appointment Assistant</h3>
+      <div className="bg-gradient-to-r from-primary-500 to-primary-700 text-white p-4 rounded-t-lg flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-white flex items-center justify-center overflow-hidden flex-shrink-0">
+            <Image src="/logo.png" alt="Reva" width={32} height={32} />
+          </div>
+          <div className="leading-tight">
+            <h3 className="font-semibold">Reva</h3>
+            <p className="text-[11px] text-white/80">Appointment assistant</p>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <button
             onClick={toggleChat}
-            className="hover:bg-primary-700 p-1 rounded transition-colors"
+            className="hover:bg-white/15 p-1 rounded transition-colors"
             aria-label="Minimize chat"
           >
             <Minimize2 size={18} />
           </button>
           <button
             onClick={closeChat}
-            className="hover:bg-primary-700 p-1 rounded transition-colors"
+            className="hover:bg-white/15 p-1 rounded transition-colors"
             aria-label="Close chat"
           >
             <X size={18} />
@@ -302,9 +308,16 @@ const FloatingChatWidget = forwardRef<FloatingChatWidgetRef>((props, ref) => {
           <div className="flex-1 overflow-y-auto p-4 space-y-4 chat-scrollbar bg-gray-50">
             {messages.length === 0 && (
               <div className="text-center text-gray-500 py-8">
-                <MessageCircle size={48} className="mx-auto mb-4 text-gray-300" />
+                <Image
+                  src="/logo.png"
+                  alt="Reva"
+                  width={56}
+                  height={56}
+                  className="mx-auto mb-4 rounded-xl"
+                />
                 <p className="text-sm">
-                  Hi! I'm your appointment scheduling assistant. How can I help you today?
+                  Hi, I&apos;m Reva 👋 I can help you book an appointment or answer a quick
+                  question. What do you need today?
                 </p>
               </div>
             )}
